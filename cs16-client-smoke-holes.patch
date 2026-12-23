@@ -1,0 +1,614 @@
+diff --git a/cl_dll/cdll_int.cpp b/cl_dll/cdll_int.cpp
+index 4f5a9e8..0072bff 100644
+--- a/cl_dll/cdll_int.cpp
++++ b/cl_dll/cdll_int.cpp
+@@ -34,6 +34,7 @@
+ #include "IParticleMan_Active.h"
+ #include "CMiniMem.h"
+ #include "environment.h"
++#include "events/smoke_holes.h"
+ 
+ #include "cl_util.h"
+ 
+@@ -129,6 +130,7 @@ void DLLEXPORT HUD_Shutdown( void )
+ 	Input_Shutdown();
+ 	Localize_Free();
+ 	g_Environment.Clear();
++	SmokeHoles_Clear();
+ 	if (g_pParticleMan)
+ 	{
+ 		CL_UnloadParticleMan();
+diff --git a/cl_dll/entity.cpp b/cl_dll/entity.cpp
+index 582ef53..3943c2b 100644
+--- a/cl_dll/entity.cpp
++++ b/cl_dll/entity.cpp
+@@ -26,6 +26,7 @@
+ #include "ev_hldm.h"
+ #include "particleman.h"
+ #include "particleman_internal.h"
++#include "events/smoke_holes.h"
+ 
+ extern vec3_t v_origin;
+ 
+@@ -471,6 +472,7 @@ void DLLEXPORT HUD_TempEntUpdate (
+ 		}
+ 		if ( !active )		// Kill it
+ 		{
++			SmokeHoles_OnTempEntFreed( pTemp );
+ 			pTemp->next = *ppTempEntFree;
+ 			*ppTempEntFree = pTemp;
+ 			if ( !pprev )	// Deleting at head of list
+diff --git a/cl_dll/events/ev_cs16.cpp b/cl_dll/events/ev_cs16.cpp
+index 3fcef75..89b5dbc 100644
+--- a/cl_dll/events/ev_cs16.cpp
++++ b/cl_dll/events/ev_cs16.cpp
+@@ -41,6 +41,7 @@
+ #include "pm_shared.h"
+ #include "com_weapons.h"
+ #include "draw_util.h"
++#include "smoke_holes.h"
+ 
+ extern float g_flRoundTime;
+ 
+@@ -638,6 +639,9 @@ void EV_HLDM_FireBullets(int idx,
+ 				break;
+ 			}
+ 
++			// Carve holes in active smoke grenade clouds along this bullet trace segment.
++			SmokeHoles_ProcessBulletRay( vecShotSrc, tr.endpos );
++
+ 			if ( flCurrentDistance > flPenetrationDistance )
+ 				iShotPenetration = 0;
+ 			else iShotPenetration--;
+diff --git a/cl_dll/events/event_createsmoke.cpp b/cl_dll/events/event_createsmoke.cpp
+index 0d267fb..8e8f3e0 100644
+--- a/cl_dll/events/event_createsmoke.cpp
++++ b/cl_dll/events/event_createsmoke.cpp
+@@ -28,6 +28,7 @@
+ #include "events.h"
+ 
+ #include "com_model.h"
++#include "smoke_holes.h"
+ 
+ #define SMOKE_CLOUDS 20
+ 
+@@ -57,15 +58,7 @@ void EV_CreateSmoke(event_args_s *args)
+ 				pTemp->flags |= (FTENT_SPRANIMATELOOP | FTENT_COLLIDEWORLD | FTENT_CLIENTCUSTOM);
+ 				pTemp->flags &= ~(FTENT_NOMODEL);
+ 				pTemp->die = gEngfuncs.GetClientTime() + 30.0f;
+-				pTemp->callback = [](struct tempent_s *te, float frametime, float currenttime) -> void
+-				{
+-					if( te->entity.curstate.renderamt > 0 && currenttime >= te->entity.curstate.fuser3 )
+-					{
+-						te->entity.curstate.renderamt = 255.0f - (currenttime - te->entity.curstate.fuser3) * te->entity.baseline.renderamt ;
+-						if( te->entity.curstate.renderamt < 0 ) te->entity.curstate.renderamt = 0;
+-					}
+-					EV_CS16Client_KillEveryRound( te, frametime, currenttime );
+-				};
++				pTemp->callback = SmokeHoles_UpdateParticle;
+ 
+ 				// !!! Setup model !!!
+ 				pTemp->entity.model = (struct model_s*)pGasModel;
+@@ -86,6 +79,9 @@ void EV_CreateSmoke(event_args_s *args)
+ 				pTemp->entity.baseline.origin.y = Com_RandomLong(-5, 5);
+ 				pTemp->entity.baseline.renderamt = 18;
+ 
++				// Cache this smoke cloud puff for client-side bullet hole ray-sphere checks
++				SmokeHoles_Register( pTemp, pGasModel );
++
+ 				if( i == 0 )
+ 				{
+ 					gHUD.m_Spectator.AddOverviewEntityToList( gHUD.m_hGasPuff, &pTemp->entity, 14.0f );
+diff --git a/cl_dll/events/smoke_holes.cpp b/cl_dll/events/smoke_holes.cpp
+new file mode 100644
+index 0000000..bd88099
+--- /dev/null
++++ b/cl_dll/events/smoke_holes.cpp
+@@ -0,0 +1,385 @@
++/*
++*
++*    This program is free software; you can redistribute it and/or modify it
++*    under the terms of the GNU General Public License as published by the
++*    Free Software Foundation; either version 2 of the License, or (at
++*    your option) any later version.
++*
++*    This program is distributed in the hope that it will be useful, but
++*    WITHOUT ANY WARRANTY; without even the implied warranty of
++*    MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++*    General Public License for more details.
++*
++*/
++#include "hud.h"
++#include "cl_util.h"
++#include "const.h"
++#include "entity_state.h"
++#include "cl_entity.h"
++#include "r_efx.h"
++#include "com_model.h"
++#include "pmtrace.h"
++#include "ev_hldm.h"
++#include "smoke_holes.h"
++
++#include <string.h>
++
++namespace
++{
++// 20 clouds per smoke grenade -> room for ~12 simultaneous full smokes with zero heap allocs.
++constexpr int MAX_TRACKED_SMOKE_PUFFS = 256;
++
++// Hard cap on ray-sphere tests per bullet segment to bound mobile CPU cost.
++constexpr int MAX_SMOKE_TESTS_PER_BULLET = 128;
++
++// Fallback sprite half-extent (unscaled) if model bounds are unavailable.
++constexpr float DEFAULT_PUFF_HALF_SIZE = 32.0f;
++
++// Fixed-size pool and dense active index list (O(1) insert, O(1) swap-remove).
++SmokeHoleParticle g_SmokePool[MAX_TRACKED_SMOKE_PUFFS];
++int g_ActiveIndices[MAX_TRACKED_SMOKE_PUFFS];
++int g_ActiveCount = 0;
++bool g_Initialized = false;
++
++inline float ClampFloat( float val, float lo, float hi )
++{
++	if( val < lo ) return lo;
++	if( val > hi ) return hi;
++	return val;
++}
++
++inline bool IsSlotMatchingTempEnt( const SmokeHoleParticle &slot, const TEMPENTITY *te )
++{
++	return slot.activePos >= 0
++		&& slot.pTemp == te
++		&& slot.pModel == te->entity.model
++		&& slot.spawnTime == te->entity.curstate.fuser4;
++}
++
++// Compute the sphere hit radius from the sprite model bounds and scale.
++float ComputePuffRadius( const TEMPENTITY *te, const model_s *pGasModel )
++{
++	float halfExtent = DEFAULT_PUFF_HALF_SIZE;
++	if( pGasModel )
++	{
++		float bx = pGasModel->maxs[0];
++		float bz = pGasModel->maxs[2];
++		if( bx > 0.0f || bz > 0.0f )
++			halfExtent = ( bx > bz ) ? bx : bz;
++	}
++
++	float scale = te->entity.curstate.scale;
++	if( scale <= 0.0f )
++		scale = 1.0f;
++
++	float radiusScale = gHUD.cl_smoke_hole_radius_scale ? gHUD.cl_smoke_hole_radius_scale->value : 0.45f;
++	radiusScale = ClampFloat( radiusScale, 0.1f, 1.5f );
++
++	// Use a tunable fraction of the scaled sprite half-size so bullets carve a local hole
++	// instead of erasing an entire giant billboard when grazing its transparent edge.
++	return halfExtent * scale * radiusScale;
++}
++
++// Free a cache slot in O(1) via swap-remove on g_ActiveIndices.
++void ReleaseSlot( int slotIdx )
++{
++	if( slotIdx < 0 || slotIdx >= MAX_TRACKED_SMOKE_PUFFS )
++		return;
++
++	SmokeHoleParticle &slot = g_SmokePool[slotIdx];
++	if( slot.activePos < 0 )
++		return;
++
++	// Clear handle on the tempent only if it still belongs to this entry.
++	if( slot.pTemp && slot.pTemp->entity.curstate.iuser1 == slotIdx + 1 )
++		slot.pTemp->entity.curstate.iuser1 = 0;
++
++	int pos = slot.activePos;
++	int lastIdx = g_ActiveIndices[g_ActiveCount - 1];
++	g_ActiveIndices[pos] = lastIdx;
++	g_SmokePool[lastIdx].activePos = pos;
++	g_ActiveCount--;
++
++	memset( &slot, 0, sizeof( slot ) );
++	slot.activePos = -1;
++}
++
++// Allocate a slot from the fixed pool. If full, evict the oldest active smoke puff.
++int AcquireSlot()
++{
++	if( g_ActiveCount >= MAX_TRACKED_SMOKE_PUFFS )
++	{
++		// Find the oldest tracked puff so newest smoke grenades stay interactive.
++		int oldestSlot = g_ActiveIndices[0];
++		float oldestTime = g_SmokePool[oldestSlot].spawnTime;
++		for( int i = 1; i < g_ActiveCount; i++ )
++		{
++			int idx = g_ActiveIndices[i];
++			if( g_SmokePool[idx].spawnTime < oldestTime )
++			{
++				oldestTime = g_SmokePool[idx].spawnTime;
++				oldestSlot = idx;
++			}
++		}
++		ReleaseSlot( oldestSlot );
++	}
++
++	for( int i = 0; i < MAX_TRACKED_SMOKE_PUFFS; i++ )
++	{
++		if( g_SmokePool[i].activePos < 0 )
++			return i;
++	}
++	return -1;
++}
++
++void TriggerParticleFade( SmokeHoleParticle &slot )
++{
++	float fadeOutDuration = gHUD.cl_smoke_hole_fadeout ? gHUD.cl_smoke_hole_fadeout->value : 0.45f;
++	fadeOutDuration = ClampFloat( fadeOutDuration, 0.05f, 2.0f );
++
++	switch( slot.state )
++	{
++	case SMOKE_HOLE_IDLE:
++	case SMOKE_HOLE_REFORMING:
++		// Smoothly fade down from the particle's current alpha.
++		slot.startAlpha = slot.alpha;
++		slot.fadeDuration = fadeOutDuration * ClampFloat( slot.alpha, 0.1f, 1.0f );
++		slot.stateTimer = 0.0f;
++		slot.state = SMOKE_HOLE_FADING_OUT;
++		break;
++
++	case SMOKE_HOLE_FADING_OUT:
++		// Already clearing; do not stall the fade-out.
++		break;
++
++	case SMOKE_HOLE_CLEARED:
++		// Sustained fire keeps the hole open (CS2-style).
++		slot.stateTimer = 0.0f;
++		break;
++	}
++}
++} // namespace
++
++void SmokeHoles_Clear( void )
++{
++	for( int i = 0; i < MAX_TRACKED_SMOKE_PUFFS; i++ )
++	{
++		memset( &g_SmokePool[i], 0, sizeof( g_SmokePool[i] ) );
++		g_SmokePool[i].activePos = -1;
++	}
++	g_ActiveCount = 0;
++	g_Initialized = true;
++}
++
++void SmokeHoles_Register( TEMPENTITY *te, const model_s *pGasModel )
++{
++	if( !te || !pGasModel )
++		return;
++
++	if( !g_Initialized )
++		SmokeHoles_Clear();
++
++	int slotIdx = AcquireSlot();
++	if( slotIdx < 0 )
++		return;
++
++	SmokeHoleParticle &slot = g_SmokePool[slotIdx];
++	slot.pTemp = te;
++	slot.pModel = const_cast<model_s *>( pGasModel );
++	slot.spawnTime = te->entity.curstate.fuser4;
++	slot.pos = te->entity.origin;
++	slot.radius = ComputePuffRadius( te, pGasModel );
++	slot.alpha = 1.0f;
++	slot.startAlpha = 1.0f;
++	slot.fadeDuration = 0.0f;
++	slot.stateTimer = 0.0f;
++	slot.state = SMOKE_HOLE_IDLE;
++	slot.activePos = g_ActiveCount;
++
++	g_ActiveIndices[g_ActiveCount++] = slotIdx;
++
++	// Store 1-based slot handle in an unused entity_state field (0 = untracked).
++	te->entity.curstate.iuser1 = slotIdx + 1;
++}
++
++void SmokeHoles_OnTempEntFreed( TEMPENTITY *te )
++{
++	if( !te )
++		return;
++
++	int handle = te->entity.curstate.iuser1;
++	if( handle <= 0 || handle > MAX_TRACKED_SMOKE_PUFFS )
++		return;
++
++	int slotIdx = handle - 1;
++	if( g_SmokePool[slotIdx].pTemp == te )
++		ReleaseSlot( slotIdx );
++}
++
++bool SmokeHoles_SegmentIntersectsSphere( const Vector &segStart, const Vector &segEnd,
++	const Vector &sphereCenter, float sphereRadius )
++{
++	// Standard closest-point-on-segment vs. sphere test.
++	// Equivalent to solving the quadratic ray-sphere equation and checking for any
++	// intersection t in [0, 1], but avoids sqrtf and cleanly handles endpoints
++	// lying inside the sphere (e.g., shooting from inside smoke or hitting a wall inside smoke).
++	Vector d = segEnd - segStart;
++	float segLenSq = DotProduct( d, d );
++	float radiusSq = sphereRadius * sphereRadius;
++
++	float distSq;
++	if( segLenSq < 1e-6f )
++	{
++		Vector diff = sphereCenter - segStart;
++		distSq = DotProduct( diff, diff );
++	}
++	else
++	{
++		Vector m = sphereCenter - segStart;
++		float t = DotProduct( m, d ) / segLenSq;
++		t = ClampFloat( t, 0.0f, 1.0f );
++
++		Vector closest = segStart + d * t;
++		Vector diff = sphereCenter - closest;
++		distSq = DotProduct( diff, diff );
++	}
++
++	return distSq <= radiusSq;
++}
++
++void SmokeHoles_ProcessBulletRay( const Vector &vecStart, const Vector &vecEnd )
++{
++	if( g_ActiveCount <= 0 )
++		return;
++
++	if( gHUD.cl_smoke_holes && gHUD.cl_smoke_holes->value <= 0.0f )
++		return;
++
++	Vector d = vecEnd - vecStart;
++	float segLenSq = DotProduct( d, d );
++	if( segLenSq < 1e-6f )
++		return;
++
++	float invSegLenSq = 1.0f / segLenSq;
++	int testsRemaining = MAX_SMOKE_TESTS_PER_BULLET;
++
++	// Iterate backward so swap-remove of stale entries is always safe.
++	for( int i = g_ActiveCount - 1; i >= 0 && testsRemaining > 0; i-- )
++	{
++		int slotIdx = g_ActiveIndices[i];
++		SmokeHoleParticle &slot = g_SmokePool[slotIdx];
++
++		// Defensive check in case the engine cleared/reused the pool (e.g. demo seek).
++		if( !slot.pTemp || !IsSlotMatchingTempEnt( slot, slot.pTemp ) )
++		{
++			ReleaseSlot( slotIdx );
++			continue;
++		}
++
++		// Sync live drifting position from the tempent only when a bullet fires.
++		slot.pos = slot.pTemp->entity.origin;
++		testsRemaining--;
++
++		// Skip particles that are already near-invisible from natural expiration.
++		if( slot.pTemp->entity.curstate.renderamt <= 0 && slot.state == SMOKE_HOLE_IDLE )
++			continue;
++
++		// Fast inlined segment-sphere test reusing invSegLenSq.
++		Vector m = slot.pos - vecStart;
++		float t = ClampFloat( DotProduct( m, d ) * invSegLenSq, 0.0f, 1.0f );
++		Vector closest = vecStart + d * t;
++		Vector diff = slot.pos - closest;
++
++		if( DotProduct( diff, diff ) <= slot.radius * slot.radius )
++		{
++			TriggerParticleFade( slot );
++		}
++	}
++}
++
++void SmokeHoles_UpdateParticle( TEMPENTITY *te, float frametime, float currenttime )
++{
++	if( !te )
++		return;
++
++	// Compute the original GoldSrc linear smoke fade-out directly from fuser3 so
++	// temporary hole clearing never interferes with natural smoke expiration.
++	float naturalAlpha = 255.0f;
++	if( currenttime >= te->entity.curstate.fuser3 )
++	{
++		naturalAlpha = 255.0f - ( currenttime - te->entity.curstate.fuser3 ) * te->entity.baseline.renderamt;
++		if( naturalAlpha < 0.0f )
++			naturalAlpha = 0.0f;
++	}
++
++	float holeAlpha = 1.0f;
++	int handle = te->entity.curstate.iuser1;
++	bool featureEnabled = ( !gHUD.cl_smoke_holes || gHUD.cl_smoke_holes->value > 0.0f );
++
++	if( featureEnabled && handle > 0 && handle <= MAX_TRACKED_SMOKE_PUFFS )
++	{
++		SmokeHoleParticle &slot = g_SmokePool[handle - 1];
++		if( IsSlotMatchingTempEnt( slot, te ) )
++		{
++			if( slot.state == SMOKE_HOLE_FADING_OUT )
++			{
++				slot.stateTimer += frametime;
++				float t = ( slot.fadeDuration > 0.0f ) ? ( slot.stateTimer / slot.fadeDuration ) : 1.0f;
++				if( t >= 1.0f )
++				{
++					slot.alpha = 0.0f;
++					slot.state = SMOKE_HOLE_CLEARED;
++					slot.stateTimer = 0.0f;
++				}
++				else
++				{
++					slot.alpha = slot.startAlpha * ( 1.0f - t );
++				}
++			}
++			else if( slot.state == SMOKE_HOLE_CLEARED )
++			{
++				slot.alpha = 0.0f;
++				float reformDuration = gHUD.cl_smoke_hole_reform ? gHUD.cl_smoke_hole_reform->value : 2.0f;
++				if( reformDuration > 0.0f )
++				{
++					float holdDuration = gHUD.cl_smoke_hole_hold ? gHUD.cl_smoke_hole_hold->value : 2.5f;
++					if( holdDuration < 0.0f )
++						holdDuration = 0.0f;
++
++					slot.stateTimer += frametime;
++					if( slot.stateTimer >= holdDuration )
++					{
++						slot.state = SMOKE_HOLE_REFORMING;
++						slot.stateTimer = 0.0f;
++						slot.fadeDuration = reformDuration;
++					}
++				}
++			}
++			else if( slot.state == SMOKE_HOLE_REFORMING )
++			{
++				slot.stateTimer += frametime;
++				float t = ( slot.fadeDuration > 0.0f ) ? ( slot.stateTimer / slot.fadeDuration ) : 1.0f;
++				if( t >= 1.0f )
++				{
++					slot.alpha = 1.0f;
++					slot.state = SMOKE_HOLE_IDLE;
++					slot.stateTimer = 0.0f;
++				}
++				else
++				{
++					slot.alpha = t;
++				}
++			}
++
++			holeAlpha = slot.alpha;
++		}
++	}
++
++	int finalAmt = (int)( naturalAlpha * holeAlpha );
++	if( finalAmt < 0 ) finalAmt = 0;
++	else if( finalAmt > 255 ) finalAmt = 255;
++
++	te->entity.curstate.renderamt = finalAmt;
++
++	EV_CS16Client_KillEveryRound( te, frametime, currenttime );
++}
+diff --git a/cl_dll/events/smoke_holes.h b/cl_dll/events/smoke_holes.h
+new file mode 100644
+index 0000000..e934398
+--- /dev/null
++++ b/cl_dll/events/smoke_holes.h
+@@ -0,0 +1,64 @@
++/*
++*
++*    This program is free software; you can redistribute it and/or modify it
++*    under the terms of the GNU General Public License as published by the
++*    Free Software Foundation; either version 2 of the License, or (at
++*    your option) any later version.
++*
++*    This program is distributed in the hope that it will be useful, but
++*    WITHOUT ANY WARRANTY; without even the implied warranty of
++*    MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++*    General Public License for more details.
++*
++*/
++#pragma once
++
++struct tempent_s;
++struct model_s;
++
++enum ESmokeHoleState
++{
++	SMOKE_HOLE_IDLE = 0,       // Untouched (or fully reformed)
++	SMOKE_HOLE_FADING_OUT = 1, // Bullet hit: fading opacity down to 0
++	SMOKE_HOLE_CLEARED = 2,    // Opacity at 0, holding open before reformation
++	SMOKE_HOLE_REFORMING = 3   // Slowly fading opacity back to 1
++};
++
++// Cached metadata for a single active smoke grenade cloud particle.
++// Keeping this outside TEMPENTITY avoids changing the engine ABI.
++struct SmokeHoleParticle
++{
++	struct tempent_s *pTemp;   // Live engine tempent pointer
++	struct model_s   *pModel;  // Expected sprite pointer (defensive reuse check)
++	float             spawnTime; // Matches curstate.fuser4 (identity token)
++	Vector            pos;     // Last known world position
++	float             radius;  // Hit-test sphere radius in GoldSrc units
++	float             alpha;   // Hole opacity multiplier in [0.0f, 1.0f]
++	float             startAlpha;   // Alpha when the current fade-out started
++	float             fadeDuration; // Duration of current fade-out or reform phase
++	float             stateTimer;   // Elapsed time inside current state
++	ESmokeHoleState   state;
++	int               activePos;    // Index into compact active list (-1 if inactive)
++};
++
++// Initialize/reset the active smoke cache (call on map load and client shutdown).
++void SmokeHoles_Clear( void );
++
++// Register a newly spawned smoke grenade TEMPENTITY into the active cache.
++// Uses te->entity.curstate.iuser1 as a 1-based slot handle for O(1) lookup/removal.
++void SmokeHoles_Register( struct tempent_s *te, const struct model_s *pGasModel );
++
++// Unregister a TEMPENTITY when HUD_TempEntUpdate returns it to the free list.
++void SmokeHoles_OnTempEntFreed( struct tempent_s *te );
++
++// Test a finite bullet segment [vecStart, vecEnd] against all active smoke spheres.
++// Call ONLY when a bullet is fired (never per frame).
++void SmokeHoles_ProcessBulletRay( const Vector &vecStart, const Vector &vecEnd );
++
++// Update a single smoke particle's hole fade/reformation and apply combined alpha.
++// Called inside the smoke TEMPENTITY's existing callback (O(1) slot lookup).
++void SmokeHoles_UpdateParticle( struct tempent_s *te, float frametime, float currenttime );
++
++// Standard finite-segment vs. sphere intersection test (no sqrtf).
++bool SmokeHoles_SegmentIntersectsSphere( const Vector &segStart, const Vector &segEnd,
++	const Vector &sphereCenter, float sphereRadius );
+diff --git a/cl_dll/hud.cpp b/cl_dll/hud.cpp
+index 9ae956c..dc9c76d 100644
+--- a/cl_dll/hud.cpp
++++ b/cl_dll/hud.cpp
+@@ -340,6 +340,11 @@ void CHud :: Init( void )
+ 	m_pCvarDraw  = CVAR_CREATE( "hud_draw", "1", FCVAR_ARCHIVE );
+ 	fastsprites  = CVAR_CREATE( "fastsprites", "0", FCVAR_ARCHIVE );
+ 	cl_gunsmoke  = CVAR_CREATE( "cl_gunsmoke", "0", FCVAR_ARCHIVE );
++	cl_smoke_holes = CVAR_CREATE( "cl_smoke_holes", "1", FCVAR_ARCHIVE );
++	cl_smoke_hole_fadeout = CVAR_CREATE( "cl_smoke_hole_fadeout", "0.45", FCVAR_ARCHIVE );
++	cl_smoke_hole_hold = CVAR_CREATE( "cl_smoke_hole_hold", "2.5", FCVAR_ARCHIVE );
++	cl_smoke_hole_reform = CVAR_CREATE( "cl_smoke_hole_reform", "2.0", FCVAR_ARCHIVE );
++	cl_smoke_hole_radius_scale = CVAR_CREATE( "cl_smoke_hole_radius_scale", "0.45", FCVAR_ARCHIVE );
+ 	cl_weapon_sparks = CVAR_CREATE( "cl_weapon_sparks", "1", FCVAR_ARCHIVE );
+ 	cl_weapon_wallpuff = CVAR_CREATE( "cl_weapon_wallpuff", "1", FCVAR_ARCHIVE );
+ 	zoom_sens_ratio = CVAR_CREATE( "zoom_sensitivity_ratio", "1.2", 0 );
+diff --git a/cl_dll/hud.h b/cl_dll/hud.h
+index 0047462..defbc82 100644
+--- a/cl_dll/hud.h
++++ b/cl_dll/hud.h
+@@ -1051,6 +1051,11 @@ public:
+ 	cvar_t *cl_min_t;
+ 	cvar_t *cl_min_ct;
+ 	cvar_t *cl_gunsmoke;
++	cvar_t *cl_smoke_holes;
++	cvar_t *cl_smoke_hole_fadeout;
++	cvar_t *cl_smoke_hole_hold;
++	cvar_t *cl_smoke_hole_reform;
++	cvar_t *cl_smoke_hole_radius_scale;
+ 	cvar_t *hud_textmode;
+ 	cvar_t *hud_colored;
+ 	cvar_t *cscl_currentmoney;
+diff --git a/cl_dll/hud_msg.cpp b/cl_dll/hud_msg.cpp
+index cfd9b37..852eb7f 100644
+--- a/cl_dll/hud_msg.cpp
++++ b/cl_dll/hud_msg.cpp
+@@ -31,6 +31,7 @@
+ #include <cstring>
+ 
+ #include "events.h"
++#include "events/smoke_holes.h"
+ 
+ #define MAX_CLIENTS 32
+ 
+@@ -130,6 +131,7 @@ int CHud :: MsgFunc_InitHUD( const char *pszName, int iSize, void *pbuf )
+ 	memset( g_PlayerExtraInfo, 0, sizeof(g_PlayerExtraInfo) );
+ 
+ 	g_Environment.Initialize();
++	SmokeHoles_Clear();
+ 
+ 	// reset round time
+ 	g_flRoundTime   = 0.0f;
