@@ -58,3 +58,24 @@ its native build. The engine and client are not yet combined into a standalone
 APK; the APK above remains the original build and still requires the separate
 Xash3D application. Game files are not included and must be supplied by the
 user.
+
+## Standalone Android development
+
+The `android/` module uses the pinned Xash3D Android activity and native build,
+with `CS16SetupActivity` handling `ACTION_OPEN_DOCUMENT_TREE`, persistent URI
+permission, validation, and app-private staging.
+
+Build requirements:
+
+```bash
+export ANDROID_HOME=/path/to/android-sdk
+export ANDROID_NDK_HOME=/path/to/android-ndk
+export JAVA_HOME=/path/to/jdk17
+./scripts/build-standalone.sh
+```
+
+The build script expects Xash3D's Android dependencies and the pinned NDK
+toolchain to be provisioned. It first patches and initializes CS16Client, builds
+`arm64-v8a` and `armeabi-v7a` client libraries, and then builds the Android app.
+No APK build result is claimed until the SDK/NDK dependencies are available and
+the Gradle build completes.
