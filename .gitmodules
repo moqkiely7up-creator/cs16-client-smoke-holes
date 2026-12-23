@@ -1,0 +1,6 @@
+[submodule "vendor/cs16-client"]
+	path = vendor/cs16-client
+	url = https://github.com/FWGS/cs16-client.git
+[submodule "vendor/xash3d-fwgs"]
+	path = vendor/xash3d-fwgs
+	url = https://github.com/FWGS/xash3d-fwgs.git

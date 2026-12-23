@@ -36,3 +36,25 @@ git apply cs16-client-smoke-holes.patch
 ```
 
 Based on [FWGS/cs16-client](https://github.com/FWGS/cs16-client) (GPLv2).
+
+## Source development
+
+The source repositories are pinned as Git submodules so engine and client
+changes can be developed against known revisions without replacing the
+smoke-hole patch:
+
+- `vendor/cs16-client` — `95d69f01dfb117605fe0d5e002f592247bf0875f`
+- `vendor/xash3d-fwgs` — `833df889073b25503f912d85bd030256873f96da`
+
+Initialize the source and apply the patch with:
+
+```bash
+git submodule update --init -- vendor/cs16-client vendor/xash3d-fwgs
+./scripts/prepare-source.sh
+```
+
+The preparation script also initializes the CS16Client submodules required by
+its native build. The engine and client are not yet combined into a standalone
+APK; the APK above remains the original build and still requires the separate
+Xash3D application. Game files are not included and must be supplied by the
+user.
